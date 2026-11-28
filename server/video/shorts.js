@@ -129,10 +129,13 @@ export async function pickClips(transcript, sig, opts) {
         .catch(e => { console.warn('parte', i, e.message); failed++; lastErr = e; return []; }));
     }
     if (failed === parts.length) throw lastErr;
-    return found.sort((a, b) => (Number(b.score) || 0) - (Number(a.score) || 0)).slice(0, count + 3);
+    return found.sort((a, b) => (Number(b.score) || 0) - (Number(a.score) || 0)).slice(0, count * 2 + 4);
   };
   // IA local (contexto limitado): los vídeos largos se analizan por partes
   if ((await getSetting('llm_provider')) === 'local' && all.join('\n').length > 55000) return inParts(55000, 0, 'La IA local');
+  // Vídeos largos (más de 20 min): por tramos de ~12 min; si la IA ve una hora de golpe devuelve pocos momentos y se salta partes
+  const total = transcript.segments.at(-1)?.end || 0;
+  if (total > 1200) return inWindows(transcript, sig, opts, Math.ceil(total / 720));
   try {
     return await pickClipsOnce(transcript, sig, opts);
   } catch (e) {
@@ -146,6 +149,55 @@ export async function pickClips(transcript, sig, opts) {
     console.warn(`[IA] texto demasiado grande para el límite (${lim} tokens${perMinute ? '/min' : ''}): se analiza por partes de ${chars} caracteres`);
     return inParts(chars, perMinute ? (Number(process.env.LLM_TPM_WAIT_MS) || 62000) : 0);
   }
+}
+
+/** Analiza el vídeo en `n` tramos seguidos (con 30 s de solape) y junta los mejores momentos de todos. */
+async function inWindows(transcript, sig, opts, n) {
+  const total = transcript.segments.at(-1)?.end || 0, len = total / n;
+  const per = Math.max(3, Math.ceil(opts.count * 2 / n));
+  const found = []; let failed = 0, lastErr;
+  for (let i = 0; i < n; i++) {
+    const a = i * len - (i ? 30 : 0), b = (i + 1) * len;
+    const segs = transcript.segments.filter(s => s.end > a && s.start < b);
+    if (!segs.length) continue;
+    opts.onProgress?.(`La IA analiza el tramo ${i + 1} de ${n} (${Math.round(a / 60)}–${Math.round(b / 60)} min)…`);
+    for (let tries = 0; tries < 2; tries++) {
+      try { found.push(...await pickClipsOnce({ ...transcript, segments: segs }, sig, { ...opts, count: per, onProgress: t => opts.onProgress?.(`Tramo ${i + 1} de ${n} · ${t}`) })); break; }
+      catch (e) {
+        lastErr = e;
+        // límite por minuto de los planes gratuitos: se espera y se repite este tramo
+        if (tries === 0 && /\(429\)|\(413\)|rate limit|tokens per minute|TPM|too large|RESOURCE_EXHAUSTED/i.test(e.message)) {
+          opts.onProgress?.(`Esperando 1 minuto por el límite de la IA (tramo ${i + 1} de ${n})…`);
+          await new Promise(r => setTimeout(r, Number(process.env.LLM_TPM_WAIT_MS) || 62000));
+          continue;
+        }
+        console.warn('tramo', i, e.message); failed++; break;
+      }
+    }
+  }
+  if (!found.length && failed) throw lastErr;
+  return found.sort((x, y) => (Number(y.viral) || Number(y.score) * 10 || 0) - (Number(x.viral) || Number(x.score) * 10 || 0));
+}
+
+/** Ajusta la duración a [minSec, maxSec] acabando en una frase completa (amplía con el contexto si el momento es corto). */
+export function fitDuration(words, start, end, minSec, maxSec, videoDur = Infinity) {
+  const closes = (w, i) => { const nx = words[i + 1]; return !nx || /[.!?…]["»”]?$/.test(w.word) || nx.start - w.end > 0.5; };
+  if (minSec && end - start < minSec) {
+    const target = start + minSec, limit = Math.min(videoDur, start + maxSec);
+    let k = words.findIndex((w, i) => w.end >= target && w.end <= limit && closes(w, i));
+    if (k < 0) k = words.findIndex(w => w.end >= target && w.end <= limit);
+    if (k >= 0) end = Math.min(videoDur, words[k].end + 0.25);
+    else if (target > videoDur) { // final del vídeo: se amplía hacia atrás
+      end = videoDur;
+      const opens = words.filter((w, i) => w.start <= end - minSec && (!i || /[.!?…]["»”]?$/.test(words[i - 1].word) || w.start - words[i - 1].end > 0.5));
+      start = Math.max(0, (opens.at(-1)?.start ?? end - minSec) - 0.12);
+    }
+  }
+  if (maxSec && end - start > maxSec) {
+    const ws = words.map((w, i) => [w, i]).filter(([w, i]) => w.end > start + Math.max(minSec || 0, maxSec * 0.6) && w.end <= start + maxSec && closes(w, i));
+    end = ws.length ? ws.at(-1)[0].end + 0.25 : start + maxSec;
+  }
+  return { start, end };
 }
 
 async function pickClipsOnce(transcript, sig, { count, minSec, maxSec, language, onProgress, strict }) {
@@ -165,7 +217,7 @@ Las etiquetas entre corchetes son señales medidas del audio y el vídeo: 🔊 e
   const user = `Transcripción con marcas de tiempo en segundos:
 ${lines}
 
-Devuelve hasta ${count} clips que NO se solapen, de entre ${minSec} y ${maxSec} segundos cada uno, ordenados de más a menos viral.${strict ? `
+Devuelve ${strict ? 'hasta ' : ''}${count} clips que NO se solapen, de entre ${minSec} y ${maxSec} segundos cada uno (si un buen momento es más corto, amplíalo con el contexto de antes o de después hasta llegar a ${minSec} s), ordenados de más a menos viral.${strict ? '' : ` Hay material de sobra: devuelve los ${count}, repartidos por todo el texto (no solo el principio).`}${strict ? `
 MUY IMPORTANTE: esto es un tramo de un directo y no todo tiene valor. Elige SOLO momentos que de verdad funcionarían solos como vídeo corto
 (algo gracioso, sorprendente, emocionante, polémico, una jugada o reacción buena, un consejo o historia que se entienda sin contexto).
 Si no hay ninguno así, devuelve {"clips":[]}. NO rellenes con charla de relleno, saludos, silencios, lectura del chat sin gracia ni partes aburridas.
@@ -233,10 +285,24 @@ register('shorts.pick', async ({ id }) => {
   await q('DELETE FROM clips WHERE project_id = $1', [id]);
   let n = 0;
   const accepted = [];
+  const W = p.data.transcript.words;
+  // Si la IA devolvió menos de los pedidos, se le pide otra vez solo con las partes del vídeo que no se usaron
+  const usable = c => { const r = snap(W, Number(c.start), Number(c.end)); return Number.isFinite(r.start) && r.end - r.start > 3; };
+  if (picked.filter(usable).length < opts.count) {
+    const taken = picked.map(c => [Number(c.start), Number(c.end)]);
+    const rest = p.data.transcript.segments.filter(s => !taken.some(([a, b]) => s.end > a - 5 && s.start < b + 5));
+    if (rest.length > 20) {
+      await updateProject(id, { progress: 'La IA busca más momentos en el resto del vídeo…' });
+      picked.push(...await pickClips({ ...p.data.transcript, segments: rest }, sig, { ...opts, count: opts.count - picked.filter(usable).length + 2, language: opts.titleLanguage, onProgress: txt => updateProject(id, { progress: txt }).catch(() => {}) }).catch(() => []));
+    }
+  }
   for (const c of picked) {
-    let { start, end } = snap(p.data.transcript.words, Number(c.start), Number(c.end));
+    if (n >= opts.count) break;
+    let { start, end } = snap(W, Number(c.start), Number(c.end));
     end = Math.min(end, p.duration || end);
     if (!(end - start > 3)) continue;
+    // duración pedida (p. ej. mínimo 50 s): se amplía con contexto hasta una frase completa
+    ({ start, end } = fitDuration(W, start, end, Number(opts.minSec) || 0, Number(opts.maxSec) || 0, p.duration || Infinity));
     if (dropOverlaps([...accepted, { start, end }]).length <= accepted.length) continue; // repite casi el mismo momento
     accepted.push({ start, end });
     // Nota final: 75 % criterio de la IA + 25 % señales medidas (si hay datos de audio)
@@ -304,6 +370,19 @@ export async function renderClip(clipId, { lang } = {}, ctx = { attempt: 1, rema
   if (keep == null && (cutSilence || cutRetakes || cutFillers)) {
     await prog(cutRetakes ? 'Quitando retomas y silencios…' : 'Quitando silencios…', 0, true);
     keep = await computeKeep({ words: allWords, start: clip.start, end: clip.end, cutSilence, cutRetakes, condense, cutFillers, language: o.titleLanguage || o.language }) || [];
+    // Si los cortes dejan el clip por debajo de la duración mínima pedida, se alarga el final con más contexto (máx. 2 veces)
+    const minS = Number(o.minSec) || 0;
+    for (let k = 0; k < 2 && minS && !clip.src && !E?.words && keep.length && p.type === 'shorts'; k++) {
+      const kept = keep.reduce((t, [a, b]) => t + b - a, 0);
+      if (kept >= minS - 1) break;
+      const want = clip.end + (minS - kept) * 1.3;
+      const ext = fitDuration(allWords, clip.start, want, want - clip.start, Math.max(Number(o.maxSec) || 0, want - clip.start + 15), p.duration || Infinity);
+      if (!(ext.end > clip.end + 0.5)) break;
+      clip.end = ext.end; dur = clip.end - clip.start; parts = [{ ref: p.source, ss: clip.start, dur }];
+      await updateClip(clipId, { end: clip.end });
+      keep = await computeKeep({ words: allWords, start: clip.start, end: clip.end, cutSilence, cutRetakes, condense, cutFillers, language: o.titleLanguage || o.language }) || [];
+      console.log(`[edición automática] clip ${clipId}: alargado a ${dur.toFixed(1)} s para no quedar por debajo de ${minS} s`);
+    }
     await updateClip(clipId, { keep });
     if (keep.length) console.log(`[edición automática] clip ${clipId}: ${keep.length} tramo(s), ${(clip.end - clip.start).toFixed(1)} s → ${keep.reduce((t, [a, b]) => t + b - a, 0).toFixed(1)} s`);
   }
