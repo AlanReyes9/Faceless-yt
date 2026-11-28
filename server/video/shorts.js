@@ -217,7 +217,7 @@ Las etiquetas entre corchetes son señales medidas del audio y el vídeo: 🔊 e
   const user = `Transcripción con marcas de tiempo en segundos:
 ${lines}
 
-Devuelve ${strict ? 'hasta ' : ''}${count} clips que NO se solapen, de entre ${minSec} y ${maxSec} segundos cada uno (si un buen momento es más corto, amplíalo con el contexto de antes o de después hasta llegar a ${minSec} s), ordenados de más a menos viral.${strict ? '' : ` Hay material de sobra: devuelve los ${count}, repartidos por todo el texto (no solo el principio).`}${strict ? `
+Devuelve ${strict ? 'hasta ' : ''}${count} clips que NO se solapen, de entre ${minSec} y ${maxSec} segundos cada uno (si un buen momento es más corto, amplíalo con el contexto de antes o de después hasta llegar a ${minSec} s), ordenados de más a menos viral.${strict ? '' : ` Busca en TODO el texto (no solo al principio). Devuelve solo momentos que de verdad merezcan la pena: no rellenes con partes flojas; si hay menos momentos buenos, devuelve menos. Sé exigente y honesto con «viral»: los clips de distintas partes del vídeo se van a comparar entre sí.`}${strict ? `
 MUY IMPORTANTE: esto es un tramo de un directo y no todo tiene valor. Elige SOLO momentos que de verdad funcionarían solos como vídeo corto
 (algo gracioso, sorprendente, emocionante, polémico, una jugada o reacción buena, un consejo o historia que se entienda sin contexto).
 Si no hay ninguno así, devuelve {"clips":[]}. NO rellenes con charla de relleno, saludos, silencios, lectura del chat sin gracia ni partes aburridas.
@@ -279,7 +279,7 @@ register('shorts.pick', async ({ id }) => {
   await updateProject(id, { progress: 'La IA está buscando los mejores momentos…', percent: 50 });
   const opts = { count: 10, minSec: 20, maxSec: 60, layout: 'face', ...p.data.options };
   const sig = buildSignals({ energy: p.data.transcript.energy, words: p.data.transcript.words, cuts: p.data.cuts || [] });
-  const picked = await pickClips(p.data.transcript, sig, { ...opts, language: opts.titleLanguage, onProgress: txt => updateProject(id, { progress: txt }).catch(() => {}) });
+  let picked = await pickClips(p.data.transcript, sig, { ...opts, language: opts.titleLanguage, onProgress: txt => updateProject(id, { progress: txt }).catch(() => {}) });
   if (!picked.length) throw new Error('La IA no encontró clips en la transcripción.');
   for (const old of await q('SELECT file FROM clips WHERE project_id = $1', [id])) await removeFile(old.file);
   await q('DELETE FROM clips WHERE project_id = $1', [id]);
@@ -296,8 +296,14 @@ register('shorts.pick', async ({ id }) => {
       picked.push(...await pickClips({ ...p.data.transcript, segments: rest }, sig, { ...opts, count: opts.count - picked.filter(usable).length + 2, language: opts.titleLanguage, onProgress: txt => updateProject(id, { progress: txt }).catch(() => {}) }).catch(() => []));
     }
   }
+  // Comparación final: todos los candidatos juntos (de todo el vídeo) y se quedan los mejores de verdad
+  if (picked.length > opts.count) {
+    await updateProject(id, { progress: `La IA compara ${picked.length} momentos candidatos para quedarse con los ${opts.count} mejores…` });
+    picked = await rankCandidates(picked, p.data.transcript, opts).catch(e => { console.warn('[IA] comparación final:', e.message); return picked; });
+  }
   for (const c of picked) {
     if (n >= opts.count) break;
+    if (c.rank_drop) continue; // la IA lo descartó por flojo
     let { start, end } = snap(W, Number(c.start), Number(c.end));
     end = Math.min(end, p.duration || end);
     if (!(end - start > 3)) continue;
@@ -850,3 +856,34 @@ register('clip.thumb', async ({ clipId }) => {
   } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 });
 
+
+/**
+ * Compara todos los candidatos a la vez (las notas de cada tramo no son comparables entre sí) y los ordena de mejor a peor.
+ * Devuelve la lista reordenada; los que la IA considera flojos van al final marcados con rank_drop.
+ */
+export async function rankCandidates(cands, transcript, { count, titleLanguage, language }) {
+  const segs = transcript.segments || [];
+  const lines = cands.map((c, i) => {
+    const said = segs.filter(s => s.end > Number(c.start) && s.start < Number(c.end)).map(s => s.text).join(' ').replace(/\s+/g, ' ');
+    return `#${i} [${Math.round(c.start)}-${Math.round(c.end)} s] «${String(c.title || '').slice(0, 80)}» · ${String(c.category || '')} · nota previa ${c.viral ?? (Number(c.score) || 5) * 10}%\n${said.slice(0, 420)}${said.length > 420 ? '…' : ''}`;
+  }).join('\n\n');
+  const r = await chatJSON(
+    'Eres el editor jefe de un canal de clips virales. Comparas momentos de un vídeo largo y eliges los que mejor funcionarían como vídeos cortos (gancho, emoción, historia completa, que se entienda solo).',
+    `Estos son ${cands.length} momentos candidatos del mismo vídeo (con lo que se dice en cada uno):\n\n${lines}\n\n` +
+    `Ordénalos de MEJOR a PEOR comparándolos entre sí. Marca como flojos los que no merezcan publicarse.\n` +
+    `JSON: {"order":[números de los candidatos, de mejor a peor, todos],"weak":[números de los flojos],"viral":{"número":nota 0-100}}${titleLanguage || language ? '' : ''}`,
+    { maxTokens: 1500 });
+  const order = (Array.isArray(r.order) ? r.order : []).map(Number).filter(i => Number.isInteger(i) && cands[i]);
+  const weak = new Set((Array.isArray(r.weak) ? r.weak : []).map(Number));
+  const seen = new Set(), out = [];
+  for (const i of [...order, ...cands.map((_, k) => k)]) {
+    if (seen.has(i)) continue; seen.add(i);
+    const v = Number(r.viral?.[i] ?? r.viral?.[String(i)]);
+    out.push({ ...cands[i], ...(Number.isFinite(v) ? { viral: Math.max(1, Math.min(99, Math.round(v))) } : {}), ...(weak.has(i) ? { rank_drop: true } : {}) });
+  }
+  // nunca se descartan tantos que no lleguen a los pedidos: los flojos solo se usan si faltan
+  const strong = out.filter(c => !c.rank_drop);
+  if (strong.length < count) for (const c of out) if (c.rank_drop && strong.length < count) { delete c.rank_drop; strong.push(c); }
+  console.log(`[IA] comparación final: ${cands.length} candidatos → ${strong.length} buenos`);
+  return out;
+}
