@@ -134,7 +134,7 @@ export async function pickClips(transcript, sig, opts) {
   // IA local (contexto limitado): los vídeos largos se analizan por partes
   if ((await getSetting('llm_provider')) === 'local' && all.join('\n').length > 55000) return inParts(55000, 0, 'La IA local');
   // Vídeos largos (más de 20 min): por tramos de ~12 min; si la IA ve una hora de golpe devuelve pocos momentos y se salta partes
-  const total = transcript.segments.at(-1)?.end || 0;
+  const total = (transcript.segments.at(-1)?.end || 0) - (transcript.segments[0]?.start || 0);
   if (total > 1200) return inWindows(transcript, sig, opts, Math.ceil(total / 720));
   try {
     return await pickClipsOnce(transcript, sig, opts);
@@ -153,20 +153,20 @@ export async function pickClips(transcript, sig, opts) {
 
 /** Analiza el vídeo en `n` tramos seguidos (con 30 s de solape) y junta los mejores momentos de todos. */
 async function inWindows(transcript, sig, opts, n) {
-  const total = transcript.segments.at(-1)?.end || 0, len = total / n;
+  const t0 = transcript.segments[0]?.start || 0, total = (transcript.segments.at(-1)?.end || 0) - t0, len = total / n;
   const per = Math.max(3, Math.ceil(opts.count * 2 / n));
   const found = []; let failed = 0, lastErr;
   for (let i = 0; i < n; i++) {
-    const a = i * len - (i ? 30 : 0), b = (i + 1) * len;
+    const a = t0 + i * len - (i ? 30 : 0), b = t0 + (i + 1) * len;
     const segs = transcript.segments.filter(s => s.end > a && s.start < b);
     if (!segs.length) continue;
-    opts.onProgress?.(`La IA analiza el tramo ${i + 1} de ${n} (${Math.round(a / 60)}–${Math.round(b / 60)} min)…`);
+    opts.onProgress?.(`La IA analiza el tramo ${i + 1} de ${n} (${Math.round(Math.max(0, a) / 60)}–${Math.round(b / 60)} min)…`);
     for (let tries = 0; tries < 2; tries++) {
-      try { found.push(...await pickClipsOnce({ ...transcript, segments: segs }, sig, { ...opts, count: per, onProgress: t => opts.onProgress?.(`Tramo ${i + 1} de ${n} · ${t}`) })); break; }
+      try { found.push(...await pickClips({ ...transcript, segments: segs }, sig, { ...opts, count: per, onProgress: t => opts.onProgress?.(`Tramo ${i + 1} de ${n} · ${t}`) })); break; }
       catch (e) {
         lastErr = e;
         // límite por minuto de los planes gratuitos: se espera y se repite este tramo
-        if (tries === 0 && /\(429\)|\(413\)|rate limit|tokens per minute|TPM|too large|RESOURCE_EXHAUSTED/i.test(e.message)) {
+        if (tries === 0 && /\(429\)|rate limit|RESOURCE_EXHAUSTED|try again in/i.test(e.message)) {
           opts.onProgress?.(`Esperando 1 minuto por el límite de la IA (tramo ${i + 1} de ${n})…`);
           await new Promise(r => setTimeout(r, Number(process.env.LLM_TPM_WAIT_MS) || 62000));
           continue;
@@ -863,16 +863,26 @@ register('clip.thumb', async ({ clipId }) => {
  */
 export async function rankCandidates(cands, transcript, { count, titleLanguage, language }) {
   const segs = transcript.segments || [];
-  const lines = cands.map((c, i) => {
+  let excerpt = 420;
+  const lines = () => cands.map((c, i) => {
     const said = segs.filter(s => s.end > Number(c.start) && s.start < Number(c.end)).map(s => s.text).join(' ').replace(/\s+/g, ' ');
-    return `#${i} [${Math.round(c.start)}-${Math.round(c.end)} s] «${String(c.title || '').slice(0, 80)}» · ${String(c.category || '')} · nota previa ${c.viral ?? (Number(c.score) || 5) * 10}%\n${said.slice(0, 420)}${said.length > 420 ? '…' : ''}`;
+    return `#${i} [${Math.round(c.start)}-${Math.round(c.end)} s] «${String(c.title || '').slice(0, 80)}» · ${String(c.category || '')} · nota previa ${c.viral ?? (Number(c.score) || 5) * 10}%\n${said.slice(0, excerpt)}${said.length > excerpt ? '…' : ''}`;
   }).join('\n\n');
-  const r = await chatJSON(
+  const ask = () => chatJSON(
     'Eres el editor jefe de un canal de clips virales. Comparas momentos de un vídeo largo y eliges los que mejor funcionarían como vídeos cortos (gancho, emoción, historia completa, que se entienda solo).',
-    `Estos son ${cands.length} momentos candidatos del mismo vídeo (con lo que se dice en cada uno):\n\n${lines}\n\n` +
+    `Estos son ${cands.length} momentos candidatos del mismo vídeo (con lo que se dice en cada uno):\n\n${lines()}\n\n` +
     `Ordénalos de MEJOR a PEOR comparándolos entre sí. Marca como flojos los que no merezcan publicarse.\n` +
     `JSON: {"order":[números de los candidatos, de mejor a peor, todos],"weak":[números de los flojos],"viral":{"número":nota 0-100}}${titleLanguage || language ? '' : ''}`,
     { maxTokens: 1500 });
+  let r;
+  try { r = await ask(); }
+  catch (e) {
+    if (!/\(429\)|\(413\)|rate limit|per minute|TPM|too large/i.test(e.message)) throw e;
+    // plan gratuito con límite por minuto: se espera un minuto y se vuelve a intentar con lo dicho más resumido
+    await new Promise(res => setTimeout(res, Number(process.env.LLM_TPM_WAIT_MS) || 62000));
+    excerpt = 180;
+    r = await ask();
+  }
   const order = (Array.isArray(r.order) ? r.order : []).map(Number).filter(i => Number.isInteger(i) && cands[i]);
   const weak = new Set((Array.isArray(r.weak) ? r.weak : []).map(Number));
   const seen = new Set(), out = [];
