@@ -18,10 +18,15 @@ export const AVATAR_ENGINES = {
     res: { '768P': 0.085, '1080P': 0.17 }, tokensPerSec: 0.15, multi: true },
   wan: { id: 'fal-ai/wan/v2.2-14b/animate/replace', label: 'Wan 2.2 Animate (económico, también dibujos · fal lo retira el 4-ene-2027)', chunk: 30, min: 1,
     res: { '480p': 0.04, '580p': 0.06, '720p': 0.08 }, tokensPerSec: 0, multi: false, until: '2027-01-04' },
+  // Google Flow no tiene API: la app prepara los trozos y la instrucción, tú los generas en Flow y subes el resultado
+  flow: { id: null, label: 'Google Flow (gratis, manual · con los créditos gratis sale ~1 trozo al día)', chunk: 8, min: 2, res: { 'Flow': 0 }, multi: false, manual: true },
 };
+export const FLOW_URL = 'https://labs.google/fx/tools/flow';
+export const FLOW_PROMPT = 'Replace the person in this video with the character from the reference image. Keep exactly the same body movements, gestures, head motion, facial expressions and lip movements, the same camera framing, timing and background. Do not change the length of the video. Keep the original audio.';
 /** Coste aproximado en dólares (según las tarifas publicadas por fal; puede cambiar). */
 export function estimateCost(engine, resolution, seconds, fps = 30) {
   const e = AVATAR_ENGINES[engine]; if (!e) return null;
+  if (e.manual) return 0;
   const rate = e.res[resolution] ?? Object.values(e.res)[0];
   if (engine === 'wan') return +(seconds * fps / 16 * rate).toFixed(2); // fal cobra por fotogramas: 16 fotogramas = 1 «segundo»
   const chunks = Math.ceil(seconds / e.chunk);
@@ -64,6 +69,10 @@ register('avatar.start', async ({ id }) => {
   const e = AVATAR_ENGINES[o.engine] || AVATAR_ENGINES.recast;
   await updateProject(id, { status: 'processing', error: null, progress: 'Preparando el vídeo…', percent: 3 });
   // Reintento: los trozos ya hechos (y pagados) se conservan; se sigue por el primero que falte
+  if (p.data.avatar?.manual) { // Google Flow: si ya están todos los resultados, se unen; si no, se sigue esperando
+    if (p.data.avatar.chunks.every(c => c.ref)) return enqueue('avatar.join', { id });
+    return updateProject(id, { progress: `Esperando tus resultados de Google Flow (${p.data.avatar.chunks.filter(c => c.ref).length} de ${p.data.avatar.chunks.length})` });
+  }
   if (p.data.avatar?.chunks?.length && p.data.avatar.images?.length) {
     const next = p.data.avatar.chunks.findIndex(c => !c.ref);
     return enqueue(next < 0 ? 'avatar.join' : 'avatar.chunk', { id, i: Math.max(0, next) });
@@ -76,6 +85,19 @@ register('avatar.start', async ({ id }) => {
   // trozos iguales que no pasan del máximo (en Recast, cada plano debe durar ≤ 15 s)
   const n = Math.max(1, Math.ceil(dur / e.chunk)), len = dur / n;
   const chunks = [...Array(n).keys()].map(i => ({ ss: +(i * len).toFixed(3), dur: +Math.min(len, dur - i * len).toFixed(3) }));
+  // Google Flow: se cortan los trozos y se espera a que subas lo que genera Flow
+  if (e.manual) {
+    for (const [i, c] of chunks.entries()) {
+      await updateProject(id, { progress: `Preparando los trozos para Google Flow (${i + 1} de ${chunks.length})…`, percent: 5 });
+      const part = path.join(WORK_DIR, `avf_${id}_${i}.mp4`);
+      await ffmpeg(['-ss', String(c.ss), '-t', String(c.dur), '-i', inputPath(p.source), '-map', '0:v:0', '-map', '0:a:0?', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '160k', '-movflags', '+faststart', part]);
+      c.part = await saveFile(part, `trozo_${String(i + 1).padStart(2, '0')}_de_${chunks.length}.mp4`);
+      fs.rmSync(part, { force: true });
+    }
+    await updateProject(id, { duration: dur, status: 'processing', percent: 10, progress: `Esperando tus resultados de Google Flow (0 de ${chunks.length})`,
+      data: { ...p.data, avatar: { chunks, images: o.images || [], fps: info.fps || 30, w: info.width, h: info.height, manual: true } } });
+    return;
+  }
   // avatares: se suben una vez
   const imgs = [];
   for (const ref of (o.images || []).slice(0, e.multi ? 6 : 1)) {
@@ -142,7 +164,8 @@ register('avatar.join', async ({ id }) => {
     const files = [];
     for (const [i, c] of A.chunks.entries()) files.push(await toLocal(c.ref, path.join(dir, `${i}.mp4`)));
     const first = await probe(files[0]);
-    const W = Math.round((first.width || A.w || 720) / 2) * 2, H = Math.round((first.height || A.h || 1280) / 2) * 2;
+    // el resultado tiene el mismo tamaño que tu vídeo original (si un trozo viene en otro formato, se encaja sin deformarlo)
+    const W = Math.round((A.w || first.width || 720) / 2) * 2, H = Math.round((A.h || first.height || 1280) / 2) * 2;
     // cada trozo se ajusta a su duración original (así la imagen y la voz siguen sincronizadas aunque la IA devuelva algún fotograma de más o de menos)
     const vf = files.map((_, i) => `[${i}:v]scale=${W}:${H}:force_original_aspect_ratio=decrease,pad=${W}:${H}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,setpts=PTS-STARTPTS,tpad=stop_mode=clone:stop_duration=1,trim=duration=${A.chunks[i].dur}[v${i}]`).join(';')
       + ';' + files.map((_, i) => `[v${i}]`).join('') + `concat=n=${files.length}:v=1:a=0[v]`;
@@ -153,7 +176,7 @@ register('avatar.join', async ({ id }) => {
     const info = await probe(out);
     const ref = await saveFile(out, `avatar_${id}.mp4`);
     await removeFile(p.output);
-    for (const c of A.chunks) await removeFile(c.ref).catch(() => {});
+    for (const c of A.chunks) { if (c.ref !== c.part) await removeFile(c.ref).catch(() => {}); await removeFile(c.part).catch(() => {}); }
     await updateProject(id, { status: 'ready', ready_at: new Date().toISOString(), output: ref, duration: info.duration, progress: 'Avatar listo', percent: 100,
       data: { ...p.data, avatar: { ...A, chunks: A.chunks.map(c => ({ ss: c.ss, dur: c.dur })) } } });
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }

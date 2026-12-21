@@ -520,3 +520,7 @@ kbd { border: 1px solid var(--line, #444); border-bottom-width: 2px; border-radi
 .av-img { position: relative; width: 84px; height: 112px; border-radius: 10px; overflow: hidden; background: #000; }
 .av-img img { width: 100%; height: 100%; object-fit: cover; }
 .av-img .btn { position: absolute; top: 4px; right: 4px; padding: 2px 6px; }
+.flow-chunks { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 12px; }
+.flow-chunk { border: 1px solid var(--line); border-radius: 14px; padding: 10px; display: flex; flex-direction: column; gap: 6px; background: var(--panel2); }
+.flow-chunk.ok { border-color: rgba(34, 197, 94, .5); }
+.flow-chunk video { width: 100%; max-height: 220px; border-radius: 8px; background: #000; }

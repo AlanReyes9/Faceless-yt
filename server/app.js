@@ -394,6 +394,7 @@ function projectOut(p) {
   const { transcript, ...data } = p.data || {};
   if (data.options?.media) data.options.mediaUrls = data.options.media.map(publicUrl);
   if (data.script?.scenes) data.script.scenes = data.script.scenes.map(s => ({ ...s, mediaUrl: publicUrl(s.media) }));
+  if (data.avatar?.chunks) data.avatar = { ...data.avatar, chunks: data.avatar.chunks.map(c => ({ ...c, partUrl: c.part ? publicUrl(c.part) : null, refUrl: c.ref ? publicUrl(c.ref) : null })), imageUrls: (data.options?.images || []).map(publicUrl) };
   return { ...p, data, hasTranscript: !!transcript?.words?.length, outputUrl: publicUrl(p.output), sourceUrl: publicUrl(p.source) };
 }
 const clipOut = c => ({ ...c, url: publicUrl(c.file), thumbUrl: c.thumb ? publicUrl(c.thumb) : null, variants: Object.fromEntries(Object.entries(c.variants || {}).map(([l, v]) => [l, { title: v.title, hook: v.hook, url: publicUrl(v.file), file: v.file }])) });
@@ -815,19 +816,41 @@ app.put('/api/projects/:id/story', h(async (req, res) => {
 // ---------- Avatar IA ----------
 app.get('/api/avatar/options', h(async (req, res) => {
   const { AVATAR_ENGINES } = await import('./video/avatar.js');
-  res.json({ hasKey: !!(await getSetting('fal_key')), engines: Object.fromEntries(Object.entries(AVATAR_ENGINES).map(([k, v]) => [k, { label: v.label, res: Object.keys(v.res), multi: v.multi, min: v.min, until: v.until || null }])) });
+  res.json({ hasKey: !!(await getSetting('fal_key')), engines: Object.fromEntries(Object.entries(AVATAR_ENGINES).map(([k, v]) => [k, { label: v.label, res: Object.keys(v.res), multi: v.multi, min: v.min, until: v.until || null, manual: !!v.manual }])) });
 }));
 app.get('/api/avatar/estimate', h(async (req, res) => {
   const { estimateCost } = await import('./video/avatar.js');
   res.json({ usd: estimateCost(String(req.query.engine), String(req.query.resolution), Number(req.query.seconds) || 0, Number(req.query.fps) || 30) });
+}));
+// Google Flow (manual): subir el resultado de un trozo, usar el original, y unir
+app.put('/api/avatar/:id/chunk/:i', h(async (req, res) => {
+  const p = await getProject(req.params.id);
+  const A = p.data.avatar, c = A?.chunks?.[Number(req.params.i)];
+  if (!A?.manual || !c) throw new Error('Ese trozo no existe.');
+  const old = c.ref && c.ref !== c.part ? c.ref : null;
+  if (req.body.original) c.ref = c.part;
+  else if (req.body.ref) c.ref = String(req.body.ref);
+  else c.ref = null;
+  if (old && old !== c.ref) await removeFile(old).catch(() => {});
+  const done = A.chunks.filter(x => x.ref).length;
+  await updateProject(p.id, { data: p.data, progress: `Esperando tus resultados de Google Flow (${done} de ${A.chunks.length})`, percent: Math.round(10 + 80 * done / A.chunks.length) });
+  res.json({ ok: true, done, total: A.chunks.length });
+}));
+app.post('/api/avatar/:id/join', h(async (req, res) => {
+  const p = await getProject(req.params.id);
+  const A = p.data.avatar;
+  if (!A?.chunks?.every(c => c.ref)) throw new Error('Faltan trozos: sube el resultado de Flow de cada trozo (o marca «usar el original»).');
+  await updateProject(p.id, { status: 'processing', error: null, progress: 'Uniendo los trozos y poniendo tu voz original…', percent: 95 });
+  await enqueue('avatar.join', { id: p.id });
+  res.json({ ok: true });
 }));
 app.post('/api/avatar', h(async (req, res) => {
   const b = req.body || {};
   const { AVATAR_ENGINES } = await import('./video/avatar.js');
   if (!b.source) throw new Error('Sube el vídeo en el que hablas.');
   if (!Array.isArray(b.images) || !b.images.length) throw new Error('Sube al menos una imagen del avatar.');
-  if (!(await getSetting('fal_key'))) throw new Error('Falta la clave de fal.ai: añádela en Ajustes (fal.ai API key).');
   const engine = AVATAR_ENGINES[b.engine] ? b.engine : 'recast';
+  if (!AVATAR_ENGINES[engine].manual && !(await getSetting('fal_key'))) throw new Error('Falta la clave de fal.ai: añádela en Ajustes (fal.ai API key).');
   const options = { engine, resolution: String(b.resolution || ''), images: b.images.slice(0, 6).map(String), prompt: String(b.prompt || '').slice(0, 800), realism: !!b.realism };
   const p = await insert('projects', { type: 'avatar', title: b.title || 'Avatar IA', channel_id: Number(b.channel_id) || null, source: b.source, data: { options }, progress: 'En cola…' });
   await enqueue('avatar.start', { id: p.id });

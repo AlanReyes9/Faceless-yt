@@ -1534,6 +1534,7 @@ routes.completo = async (_, params) => {
 
 function longView(p, chs) {
   const s = p.data.script;
+  if (p.type === 'avatar' && p.data.avatar?.manual && p.status !== 'ready') return flowAssistant(p);
   return `<div class="grid g2">
     <div class="card">${p.outputUrl ? `<video src="${p.outputUrl}" controls style="width:100%;max-height:70vh;border-radius:8px;background:#000"></video>
       <div class="row" style="margin-top:10px"><a class="btn" href="${p.outputUrl}" download="video_${p.id}.mp4" target="_blank">⬇ Descargar MP4</a>
@@ -1639,7 +1640,47 @@ async function bindStoryEditor(p) {
   });
 }
 
+// ---------- Asistente de Google Flow (Avatar IA gratis, manual) ----------
+function flowAssistant(p) {
+  const A = p.data.avatar, done = A.chunks.filter(c => c.ref).length;
+  const PROMPT = 'Replace the person in this video with the character from the reference image. Keep exactly the same body movements, gestures, head motion, facial expressions and lip movements, the same camera framing, timing and background. Do not change the length of the video. Keep the original audio.';
+  return `<div class="card stack" id="flowA">
+    <h2 style="margin:0">🎬 Asistente de Google Flow · ${done} de ${A.chunks.length} trozos listos</h2>
+    <ol class="small" style="line-height:1.7;margin:0 0 0 18px">
+      <li>Pulsa <b>«Abrir Google Flow»</b> (inicia sesión con tu cuenta de Google). La instrucción se copia sola.</li>
+      <li>En Flow, crea un proyecto y elige <b>editar / transformar un vídeo</b> (con Gemini Omni). Sube el <b>trozo</b> y la <b>imagen del avatar</b>, pega la instrucción y genera. Elige el formato <b>${(A.h || 0) > (A.w || 0) ? 'vertical 9:16' : 'horizontal 16:9'}</b>, como tu vídeo.</li>
+      <li>Descarga el resultado de Flow y súbelo aquí en su trozo. Repite con cada trozo (con los créditos gratis, ~1 trozo al día).</li>
+      <li>Cuando estén todos, pulsa <b>«Unir y poner mi voz»</b>.</li></ol>
+    <div class="row"><button class="btn gold" id="flowOpen">↗ Abrir Google Flow y copiar la instrucción</button><button class="btn" id="flowCopy">📋 Copiar instrucción</button>
+      ${A.imageUrls?.[0] ? `<a class="btn" href="${esc(A.imageUrls[0])}" download="avatar.png">⬇ Imagen del avatar</a>` : ''}</div>
+    <details class="small"><summary>Ver la instrucción (en inglés, la que mejor entiende Flow)</summary><div class="muted" style="margin-top:6px">${esc(PROMPT)}</div></details>
+    <div class="flow-chunks">${A.chunks.map((c, i) => `<div class="flow-chunk ${c.ref ? 'ok' : ''}">
+      <b>Trozo ${i + 1}</b><span class="small muted">${mmss(c.ss)} – ${mmss(c.ss + c.dur)} · ${c.dur.toFixed(1)} s</span>
+      ${c.partUrl ? `<video src="${esc(c.refUrl || c.partUrl)}" controls preload="metadata" playsinline></video>` : ''}
+      <div class="row" style="gap:6px">${c.partUrl ? `<a class="btn sm" href="${esc(c.partUrl)}" download="trozo_${i + 1}.mp4">⬇ Trozo</a>` : ''}
+        <button class="btn sm gold" data-fup="${i}">${c.ref && c.ref !== c.part ? '↻ Cambiar resultado' : '⬆ Subir resultado de Flow'}</button>
+        <button class="btn sm" data-forig="${i}" title="Dejar este trozo sin cambiar">${c.ref && c.ref === c.part ? '✓ Original' : 'Usar el original'}</button></div>
+      <div class="small">${c.ref ? (c.ref === c.part ? '✓ Se usará el trozo original' : '✓ Resultado de Flow subido') : '<span class="muted">Pendiente</span>'}</div></div>`).join('')}</div>
+    <input type="file" id="flowFile" accept="video/*" hidden>
+    <button class="btn gold" id="flowJoin" ${done === A.chunks.length ? '' : 'disabled'}>🎬 Unir y poner mi voz original</button>
+    <div class="small muted">Al unir, cada trozo se ajusta a su duración original y se pone el audio de tu vídeo, así dice exactamente lo mismo.</div></div>`;
+}
+function bindFlow(p) {
+  const root = $('#flowA'); if (!root) return;
+  const PROMPT = 'Replace the person in this video with the character from the reference image. Keep exactly the same body movements, gestures, head motion, facial expressions and lip movements, the same camera framing, timing and background. Do not change the length of the video. Keep the original audio.';
+  $('#flowCopy').onclick = async () => { await copyText(PROMPT) ? toast('📋 Instrucción copiada', 'good') : toast('No se pudo copiar', 'bad'); };
+  $('#flowOpen').onclick = async () => { await copyText(PROMPT); window.open('https://labs.google/fx/tools/flow', '_blank'); toast('📋 Instrucción copiada: pégala en Flow', 'good'); };
+  let cur = null;
+  root.querySelectorAll('[data-fup]').forEach(b => b.onclick = () => { cur = Number(b.dataset.fup); $('#flowFile').value = ''; $('#flowFile').click(); });
+  $('#flowFile').onchange = () => { const file = $('#flowFile').files[0]; if (!file || cur == null) return; const b = root.querySelector(`[data-fup="${cur}"]`);
+    busy(b, async () => { const ref = await uploadFile(file, pct => { b.textContent = `Subiendo… ${pct}%`; });
+      await api(`/api/avatar/${p.id}/chunk/${cur}`, { method: 'PUT', body: { ref } }); toast(`✓ Trozo ${cur + 1} listo`, 'good'); router(); }); };
+  root.querySelectorAll('[data-forig]').forEach(b => b.onclick = () => busy(b, async () => { await api(`/api/avatar/${p.id}/chunk/${b.dataset.forig}`, { method: 'PUT', body: { original: true } }); router(); }));
+  $('#flowJoin').onclick = e => busy(e.target, async () => { await api(`/api/avatar/${p.id}/join`, { method: 'POST' }); toast('🎬 Uniendo los trozos…', 'good'); router(); });
+}
+
 function bindLong(p) {
+  if (p.type === 'avatar') bindFlow(p);
   if (p.type === 'story') bindStoryEditor(p);
   const ps = $('#psocial'); if (ps) ps.onclick = () => socialDialog({ project_id: p.id, caption: p.data.script?.title || p.title || '' });
   const b = $('#pub'); if (!b) return;
@@ -1685,11 +1726,12 @@ routes.avatar = async () => {
   <h2 style="margin-top:28px">Mis vídeos con avatar</h2><div class="card" id="list"></div>`;
   const f = $('#f'); let src = null, dur = 0, fps = 30; const images = [];
   const sel = () => o.engines[f.engine.value];
-  const fillRes = () => { const e = sel(); f.resolution.innerHTML = e.res.map(r => `<option>${r}</option>`).join(''); $('#recastOpts').hidden = !e.multi; $('#imgHint').textContent = e.multi ? '(una por persona del vídeo, hasta 6)' : '(se usa la primera)'; cost(); };
+  const fillRes = () => { const e = sel(); f.resolution.innerHTML = e.res.map(r => `<option>${r}</option>`).join(''); f.resolution.disabled = !!e.manual; $('#go').disabled = !e.manual && !o.hasKey; $('#recastOpts').hidden = !e.multi; $('#imgHint').textContent = e.multi ? '(una por persona del vídeo, hasta 6)' : '(se usa la primera)'; cost(); };
   const cost = async () => {
     if (!dur) return;
     const r = await api(`/api/avatar/estimate?engine=${f.engine.value}&resolution=${encodeURIComponent(f.resolution.value)}&seconds=${dur}&fps=${fps}`).catch(() => null);
-    $('#cost').innerHTML = r?.usd != null ? `⏱ ${Math.round(dur)} s de vídeo · <b>coste aproximado: ${r.usd.toFixed(2)} $</b> en fal.ai <span class="muted">(tarifas publicadas por fal; pueden cambiar)</span>` : '';
+    $('#cost').innerHTML = sel().manual ? `⏱ ${Math.round(dur)} s de vídeo · <b>${Math.ceil(dur / 8)} trozo(s) de ~8 s</b> para hacer en Google Flow · <b>gratis</b> con tus créditos diarios (cada edición gasta ~40 de los 50 créditos gratis al día)`
+      : r?.usd != null ? `⏱ ${Math.round(dur)} s de vídeo · <b>coste aproximado: ${r.usd.toFixed(2)} $</b> en fal.ai <span class="muted">(tarifas publicadas por fal; pueden cambiar)</span>` : '';
   };
   f.engine.onchange = fillRes; f.resolution.onchange = cost; fillRes();
   $('#vdrop').onclick = () => { $('#vfile').value = ''; $('#vfile').click(); };
