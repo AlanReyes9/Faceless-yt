@@ -20,6 +20,7 @@ import { mountThumbs } from './thumbs.js';
 import { mountReport } from './report.js';
 import { mountSocial, dueSocial } from './social.js';
 import { generateScript, generateAdScript, generateMontageScript } from './video/composer.js';
+import './video/avatar.js';
 import { authUrl, handleCallback, uploadVideo, youtubeConfigured, baseUrl } from './youtube.js';
 import { analyzeChannel } from './analyzer.js';
 import { preview as cleanupPreview, runCleanup } from './cleanup.js';
@@ -811,6 +812,28 @@ app.put('/api/projects/:id/story', h(async (req, res) => {
   await enqueue('compose.scene', { id: p.id, i: 0 });
   res.json({ ok: true });
 }));
+// ---------- Avatar IA ----------
+app.get('/api/avatar/options', h(async (req, res) => {
+  const { AVATAR_ENGINES } = await import('./video/avatar.js');
+  res.json({ hasKey: !!(await getSetting('fal_key')), engines: Object.fromEntries(Object.entries(AVATAR_ENGINES).map(([k, v]) => [k, { label: v.label, res: Object.keys(v.res), multi: v.multi, min: v.min, until: v.until || null }])) });
+}));
+app.get('/api/avatar/estimate', h(async (req, res) => {
+  const { estimateCost } = await import('./video/avatar.js');
+  res.json({ usd: estimateCost(String(req.query.engine), String(req.query.resolution), Number(req.query.seconds) || 0, Number(req.query.fps) || 30) });
+}));
+app.post('/api/avatar', h(async (req, res) => {
+  const b = req.body || {};
+  const { AVATAR_ENGINES } = await import('./video/avatar.js');
+  if (!b.source) throw new Error('Sube el vídeo en el que hablas.');
+  if (!Array.isArray(b.images) || !b.images.length) throw new Error('Sube al menos una imagen del avatar.');
+  if (!(await getSetting('fal_key'))) throw new Error('Falta la clave de fal.ai: añádela en Ajustes (fal.ai API key).');
+  const engine = AVATAR_ENGINES[b.engine] ? b.engine : 'recast';
+  const options = { engine, resolution: String(b.resolution || ''), images: b.images.slice(0, 6).map(String), prompt: String(b.prompt || '').slice(0, 800), realism: !!b.realism };
+  const p = await insert('projects', { type: 'avatar', title: b.title || 'Avatar IA', channel_id: Number(b.channel_id) || null, source: b.source, data: { options }, progress: 'En cola…' });
+  await enqueue('avatar.start', { id: p.id });
+  res.json({ id: p.id });
+}));
+
 // Probar una voz antes de elegirla
 app.post('/api/voice-preview', h(async (req, res) => {
   const v = String(req.body.voice || '');
@@ -862,7 +885,7 @@ app.post('/api/projects/:id/retry', h(async (req, res) => {
     await enqueue(i == null ? 'ranking.render' : 'ranking.prep', { id: p.id, i: i ?? 0 });
     return res.json({ ok: true });
   }
-  await enqueue(p.type === 'shorts' ? 'shorts.start' : 'compose.script', { id: p.id });
+  await enqueue(p.type === 'shorts' ? 'shorts.start' : p.type === 'avatar' ? 'avatar.start' : 'compose.script', { id: p.id });
   res.json({ ok: true });
 }));
 app.patch('/api/projects/:id', h(async (req, res) => {

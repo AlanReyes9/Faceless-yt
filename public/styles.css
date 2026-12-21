@@ -515,3 +515,8 @@ kbd { border: 1px solid var(--line, #444); border-bottom-width: 2px; border-radi
 .fixhelp { margin-top: 8px; text-align: left; color: var(--text); font-size: 12.5px; }
 .fixhelp summary { cursor: pointer; font-weight: 600; }
 .fixhelp ol { margin: 6px 0 8px 18px; padding: 0; }
+
+/* Avatar IA */
+.av-img { position: relative; width: 84px; height: 112px; border-radius: 10px; overflow: hidden; background: #000; }
+.av-img img { width: 100%; height: 100%; object-fit: cover; }
+.av-img .btn { position: absolute; top: 4px; right: 4px; padding: 2px 6px; }

@@ -35,7 +35,7 @@ const pill = s => `<span class="pill ${s}">${['processing', 'rendering', 'pendin
 // ---------- Navegación ----------
 const NAV = [
   ['ESTUDIO', [['', '⌂', 'Inicio'], ['canales', '▦', 'Mis canales'], ['videos', '▤', 'Mis vídeos'], ['cola', '⏳', 'Cola de trabajos'], ['rendimiento', '📈', 'Rendimiento'], ['calendario', '▣', 'Calendario de contenido']]],
-  ['HERRAMIENTAS', [['nichos', '⌕', 'Buscador de nichos'], ['historias', '📖', 'Historias IA'], ['completo', '▶', 'Vídeo completo'], ['shorts', '✂', 'Convertir a Clips'], ['directo', '🔴', 'Clips de directos'], ['multiedit', '🧬', 'Multi Edit'],
+  ['HERRAMIENTAS', [['nichos', '⌕', 'Buscador de nichos'], ['historias', '📖', 'Historias IA'], ['avatar', '🧑‍🎤', 'Avatar IA'], ['completo', '▶', 'Vídeo completo'], ['shorts', '✂', 'Convertir a Clips'], ['directo', '🔴', 'Clips de directos'], ['multiedit', '🧬', 'Multi Edit'],
     ['ranking', '🏆', 'Rankings Top'], ['miniaturas', '🖼', 'Miniaturas IA'], ['analizador', '◎', 'Analizador']]],
   ['CUENTA', [['ajustes', '⚿', 'Ajustes y claves'], ['papelera', '🗑', 'Papelera'], ['ayuda', '?', 'Ayuda']]],
   ['ADMINISTRACIÓN', [['servidor', '⚙', 'Estado del servidor']]],
@@ -169,7 +169,7 @@ async function uploadMany(files, el) {
   el.textContent = '';
   return refs;
 }
-const TYPE_LABEL = { shorts: '✂ Clips', live: '🔴 Directo', long: '▶ Completo', ad: '✦ Anuncio', montage: '⧉ Montaje', story: '📖 Historia', ranking: '🏆 Ranking' };
+const TYPE_LABEL = { shorts: '✂ Clips', live: '🔴 Directo', long: '▶ Completo', ad: '✦ Anuncio', montage: '⧉ Montaje', story: '📖 Historia', avatar: '🧑‍🎤 Avatar', ranking: '🏆 Ranking' };
 
 const channelsCache = { list: null, async get() { return this.list ||= await api('/api/channels'); }, reset() { this.list = null; } };
 const channelOptions = (list, sel, empty = 'Sin canal') => `<option value="">${empty}</option>` + list.map(c => `<option value="${c.id}" ${c.id == sel ? 'selected' : ''}>${esc(c.name)}</option>`).join('');
@@ -1652,6 +1652,77 @@ function bindLong(p) {
     toast('¡Publicado! ' + r.url, 'good'); router();
   });
 }
+
+// ---------- Avatar IA: cambiar a la persona del vídeo por un avatar ----------
+routes.avatar = async () => {
+  const o = await api('/api/avatar/options');
+  main.innerHTML = `<h1>🧑‍🎤 Avatar IA</h1><p class="sub">Sube un vídeo tuyo hablando y una o varias imágenes del avatar: la IA cambia a la persona por el avatar con <b>tus mismos gestos, movimientos y encuadre</b>, y el vídeo dice exactamente lo mismo (se mantiene tu voz original).</p>
+  ${o.hasKey ? '' : `<div class="card warn-txt" style="margin-bottom:16px">Para usar Avatar IA necesitas una clave de <b>fal.ai</b> (de pago por uso): créala en fal.ai → Dashboard → Keys y pégala en <a href="#/ajustes">Ajustes → «fal.ai API key»</a>.</div>`}
+  <div class="grid g2">
+    <form class="card stack" id="f">
+      <div><label>1. Tu vídeo hablando</label><div class="drop" id="vdrop"><b>⬆ Elige o arrastra el vídeo</b><div class="small muted" id="vname">mp4, mov…</div></div><input type="file" id="vfile" accept="video/*" hidden>
+        <video id="vprev" controls playsinline style="width:100%;max-height:260px;border-radius:10px;margin-top:8px;display:none;background:#000"></video></div>
+      <div><label>2. Imágenes del avatar <span class="small muted" id="imgHint"></span></label>
+        <div class="row" id="imgs" style="gap:8px"></div>
+        <button type="button" class="btn sm" id="addImg">＋ Añadir imagen</button><input type="file" id="ifile" accept="image/*" multiple hidden>
+        <div class="small muted">Mejor de cuerpo entero o medio cuerpo, de frente, con buena luz y parecido al encuadre de tu vídeo.</div></div>
+      <div class="row"><div style="flex:2"><label>Motor de IA</label><select name="engine">${Object.entries(o.engines).map(([k, v]) => `<option value="${k}">${esc(v.label)}</option>`).join('')}</select></div>
+        <div style="flex:1"><label>Calidad</label><select name="resolution"></select></div></div>
+      <div id="recastOpts" class="stack"><div><label>Indicaciones (opcional)</label><input name="prompt" placeholder="Ej.: mantén la ropa del avatar y el fondo original"></div>
+        <label class="check"><input type="checkbox" name="realism"> Más realismo en piel y fusión (puede tardar más)</label></div>
+      <div><label>Título</label><input name="title" placeholder="Mi vídeo con avatar"></div>
+      <div class="card small" id="cost" style="background:var(--panel2)">Sube el vídeo para ver el coste aproximado.</div>
+      <button class="btn gold" id="go" ${o.hasKey ? '' : 'disabled'}>🎬 Crear vídeo con el avatar</button>
+      <div class="small muted">Se hace en la nube (fal.ai) y se paga por segundo de vídeo. Usa solo tu propia imagen o avatares que tengas derecho a usar, y nunca para hacerte pasar por otra persona.</div>
+    </form>
+    <div class="card"><h2>Cómo funciona</h2><ol class="small" style="line-height:1.7">
+      <li>El vídeo se parte en trozos cortos y la IA cambia a la persona por el avatar en cada uno.</li>
+      <li>Se respetan tus gestos, movimientos, la cámara y los cortes.</li>
+      <li>Se unen los trozos y se pone tu voz original, así dice exactamente lo mismo.</li>
+      <li>Si algo falla, «Reintentar» sigue por donde iba (lo ya hecho no se vuelve a pagar).</li></ol>
+      <div class="small muted">H3 Max Recast admite varias fotos (una por persona). Wan Animate usa la primera imagen y sirve también para avatares de dibujo o 3D.</div></div>
+  </div>
+  <h2 style="margin-top:28px">Mis vídeos con avatar</h2><div class="card" id="list"></div>`;
+  const f = $('#f'); let src = null, dur = 0, fps = 30; const images = [];
+  const sel = () => o.engines[f.engine.value];
+  const fillRes = () => { const e = sel(); f.resolution.innerHTML = e.res.map(r => `<option>${r}</option>`).join(''); $('#recastOpts').hidden = !e.multi; $('#imgHint').textContent = e.multi ? '(una por persona del vídeo, hasta 6)' : '(se usa la primera)'; cost(); };
+  const cost = async () => {
+    if (!dur) return;
+    const r = await api(`/api/avatar/estimate?engine=${f.engine.value}&resolution=${encodeURIComponent(f.resolution.value)}&seconds=${dur}&fps=${fps}`).catch(() => null);
+    $('#cost').innerHTML = r?.usd != null ? `⏱ ${Math.round(dur)} s de vídeo · <b>coste aproximado: ${r.usd.toFixed(2)} $</b> en fal.ai <span class="muted">(tarifas publicadas por fal; pueden cambiar)</span>` : '';
+  };
+  f.engine.onchange = fillRes; f.resolution.onchange = cost; fillRes();
+  $('#vdrop').onclick = () => { $('#vfile').value = ''; $('#vfile').click(); };
+  $('#vfile').onchange = () => busy($('#go'), async () => {
+    const file = $('#vfile').files[0]; if (!file) return;
+    const v = $('#vprev'); v.src = URL.createObjectURL(file); v.style.display = 'block';
+    v.onloadedmetadata = () => { dur = v.duration; cost(); };
+    $('#vname').textContent = 'Subiendo… ' + file.name;
+    src = await uploadFile(file, pct => { $('#vname').textContent = `Subiendo… ${pct}%`; });
+    $('#vname').textContent = '✓ ' + file.name;
+    if (!f.title.value) f.title.value = file.name.replace(/\.[^.]+$/, '');
+  });
+  const drawImgs = () => { $('#imgs').innerHTML = images.map((x, i) => `<div class="av-img"><img src="${esc(x.url)}" alt=""><button type="button" class="btn sm red" data-rm="${i}">✕</button></div>`).join('');
+    $('#imgs').querySelectorAll('[data-rm]').forEach(b => b.onclick = () => { images.splice(Number(b.dataset.rm), 1); drawImgs(); }); };
+  $('#addImg').onclick = () => { $('#ifile').value = ''; $('#ifile').click(); };
+  $('#ifile').onchange = () => busy($('#addImg'), async () => {
+    for (const file of [...$('#ifile').files].slice(0, 6 - images.length)) {
+      const fd = new FormData(); fd.append('file', file, file.name);
+      const r = await fetch('/api/upload', { method: 'POST', body: fd }).then(x => x.json());
+      if (!r.ref) throw new Error(r.error || 'No se pudo subir la imagen.');
+      images.push({ ref: r.ref, url: r.url || URL.createObjectURL(file) });
+    }
+    drawImgs();
+  });
+  f.onsubmit = e => { e.preventDefault(); busy($('#go'), async () => {
+    if (!src) throw new Error('Sube primero tu vídeo.');
+    if (!images.length) throw new Error('Añade al menos una imagen del avatar.');
+    const d = Object.fromEntries(new FormData(f));
+    const r = await api('/api/avatar', { method: 'POST', body: { ...d, realism: f.realism.checked, source: src, images: images.map(x => x.ref) } });
+    location.hash = '#/proyecto/' + r.id;
+  }); };
+  $('#list').innerHTML = projectTable(await api('/api/projects?type=avatar'));
+};
 
 // ---------- Historias IA y Frutinovelas ----------
 routes.historias = async (_, params) => {

@@ -41,6 +41,7 @@ export const FIELDS = {
   groq_key: { secret: true, label: 'Groq API key (transcripción Whisper barata)', group: 'IA de texto / voz / transcripción' },
   openrouter_key: { secret: true, label: 'OpenRouter API key', group: 'IA de texto / voz / transcripción' },
   elevenlabs_key: { secret: true, label: 'ElevenLabs API key', group: 'Voz' },
+  fal_key: { secret: true, label: 'fal.ai API key (Avatar IA · de pago por uso · fal.ai/dashboard/keys)', group: 'Material' },
   pollinations_key: { secret: true, label: 'Pollinations API key (opcional: imágenes sin marca de agua)', group: 'Material' },
   pixabay_key: { secret: true, label: 'Pixabay API key (vídeos de stock, gratis)', group: 'Material' },
   pexels_key: { secret: true, label: 'Pexels API key (vídeos de stock, opcional)', group: 'Material' },
